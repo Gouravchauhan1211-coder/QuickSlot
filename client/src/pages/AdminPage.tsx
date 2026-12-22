@@ -51,6 +51,7 @@ interface Booking {
     phone: string;
     companyName: string | null;
     round: string | null;
+    message: string | null;
   };
 }
 
@@ -97,7 +98,7 @@ export function AdminPage() {
   // Owner data
   const [googleStatus, setGoogleStatus] = useState<GoogleStatus | null>(null);
   const [bookings, setBookings] = useState<Booking[]>([]);
-  const [bookingFilter, setBookingFilter] = useState<"all" | "upcoming" | "sync_failed">("upcoming");
+  const [bookingFilter, setBookingFilter] = useState<"all" | "upcoming" | "sync_failed">("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [settings, setSettings] = useState<Settings | null>(null);
   const [blockedDates, setBlockedDates] = useState<BlockedDate[]>([]);
@@ -584,6 +585,11 @@ export function AdminPage() {
                           <p className="text-xs text-slate-500 dark:text-slate-400">
                             {b.candidate.email} • {b.candidate.phone}
                           </p>
+                          {b.candidate.message && (
+                            <p className="mt-1 text-xs italic text-slate-600 dark:text-slate-400">
+                              &ldquo;{b.candidate.message}&rdquo;
+                            </p>
+                          )}
                         </td>
                         <td className="py-3 pr-4">
                           <div className="flex flex-col items-start gap-1">
