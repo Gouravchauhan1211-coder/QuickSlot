@@ -1,0 +1,111 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum BookingStatus {
+  PENDING
+  CONFIRMED
+  CANCELLED
+  SYNC_FAILED
+}
+
+model Owner {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  passwordHash String
+  name         String
+  title        String   @default("Placement Interviewer")
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  googleConnection GoogleCalendarConnection?
+  settings         AvailabilitySettings?
+  blockedDates     BlockedDate[]
+  bookings         Booking[]
+}
+
+model GoogleCalendarConnection {
+  id                    String   @id @default(cuid())
+  ownerId               String   @unique
+  owner                 Owner    @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  googleEmail           String
+  encryptedAccessToken  String   @db.Text
+  encryptedRefreshToken String   @db.Text
+  tokenExpiry           DateTime
+  calendarId            String   @default("primary")
+  isConnected           Boolean  @default(true)
+  connectedAt           DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+}
+
+model AvailabilitySettings {
+  id                  String   @id @default(cuid())
+  ownerId             String   @unique
+  owner               Owner    @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  workingDays         Int[]    @default([1, 2, 3, 4, 5]) // 0=Sun..6=Sat
+  startTime           String   @default("10:00")
+  endTime             String   @default("17:00")
+  interviewDuration   Int      @default(30)
+  breakStartTime      String?  // Optional daily break e.g. "13:00"
+  breakEndTime        String?  // Optional daily break e.g. "14:00"
+  bufferMinutes       Int      @default(0)
+  maxInterviewsPerDay Int      @default(12)
+  bookingWindowDays   Int      @default(30)
+  timezone            String   @default("Asia/Kolkata")
+  updatedAt           DateTime @updatedAt
+}
+
+model BlockedDate {
+  id          String   @id @default(cuid())
+  ownerId     String
+  owner       Owner    @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  blockedDate String   // YYYY-MM-DD in owner timezone
+  reason      String?
+  createdAt   DateTime @default(now())
+
+  @@unique([ownerId, blockedDate])
+  @@index([ownerId, blockedDate])
+}
+
+model Candidate {
+  id          String   @id @default(cuid())
+  fullName    String
+  email       String
+  phone       String
+  companyName String?
+  round       String?
+  message     String?  @db.Text
+  createdAt   DateTime @default(now())
+
+  bookings Booking[]
+
+  @@index([email])
+}
+
+model Booking {
+  id            String        @id @default(cuid())
+  bookingCode   String        @unique
+  ownerId       String
+  owner         Owner         @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  candidateId   String
+  candidate     Candidate     @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+  bookingDate     String        // YYYY-MM-DD in owner timezone
+  startTime       DateTime
+  endTime         DateTime
+  durationMinutes Int           @default(30)
+  timezone        String
+  status        BookingStatus @default(CONFIRMED)
+  activeSlotKey String?       @unique
+  googleEventId String?
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+
+  @@index([ownerId, bookingDate])
+  @@index([ownerId, startTime, endTime])
+  @@index([status])
+}

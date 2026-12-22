@@ -1,0 +1,296 @@
+import { prisma } from "./prisma";
+import { getGoogleBusyIntervals, BusyPeriod } from "./googleCalendar";
+import { fromZonedTime, formatInTimeZone } from "date-fns-tz";
+import { addDays, addMinutes } from "date-fns";
+
+export type DateStatus = "available" | "fully_booked" | "unavailable";
+
+export interface SlotItem {
+  startTime: string;
+  endTime: string;
+  label: string;
+  status: "available" | "booked" | "unavailable";
+}
+
+function toMinutes(hhmm: string): number {
+  const [h, m] = hhmm.split(":").map(Number);
+  return h * 60 + m;
+}
+
+function overlaps(aStart: number, aEnd: number, bStart: number, bEnd: number) {
+  return aStart < bEnd && aEnd > bStart;
+}
+
+export async function getSlotsForDate(
+  ownerId: string,
+  dateStr: string,
+  requestedDuration?: number
+) {
+  const owner = await prisma.owner.findUnique({
+    where: { id: ownerId },
+    include: {
+      settings: true,
+      googleConnection: { select: { isConnected: true } },
+      blockedDates: { where: { blockedDate: dateStr } },
+    },
+  });
+
+  if (!owner || !owner.settings) {
+    throw new Error("Interviewer settings not configured");
+  }
+
+  const settings = owner.settings;
+  const duration =
+    requestedDuration && requestedDuration >= 10 && requestedDuration <= 180
+      ? requestedDuration
+      : settings.interviewDuration;
+  const timezone = "Asia/Kolkata";
+  const todayStr = formatInTimeZone(new Date(), timezone, "yyyy-MM-dd");
+  const maxDateStr = formatInTimeZone(
+    addDays(new Date(), settings.bookingWindowDays),
+    timezone,
+    "yyyy-MM-dd"
+  );
+
+  if (
+    dateStr < todayStr ||
+    dateStr > maxDateStr ||
+    owner.blockedDates.length > 0
+  ) {
+    return {
+      date: dateStr,
+      timezone,
+      durationMinutes: duration,
+      googleConnected: Boolean(owner.googleConnection?.isConnected),
+      slots: [] as SlotItem[],
+      maxReached: false,
+    };
+  }
+
+  const localStartUtc = fromZonedTime(`${dateStr}T00:00:00`, timezone);
+  const localEndUtc = fromZonedTime(`${dateStr}T23:59:59.999`, timezone);
+  const dayOfWeek = Number(formatInTimeZone(localStartUtc, timezone, "i")) % 7;
+
+  const windowStart = settings.startTime;
+  const windowEnd = settings.endTime;
+
+  if (!settings.workingDays.includes(dayOfWeek)) {
+    return {
+      date: dateStr,
+      timezone,
+      durationMinutes: duration,
+      googleConnected: Boolean(owner.googleConnection?.isConnected),
+      slots: [] as SlotItem[],
+      maxReached: false,
+    };
+  }
+
+  const activeBookings = await prisma.booking.findMany({
+    where: {
+      ownerId,
+      status: { in: ["PENDING", "CONFIRMED"] },
+      startTime: { lt: localEndUtc },
+      endTime: { gt: localStartUtc },
+    },
+    select: { startTime: true, endTime: true },
+  });
+
+  const maxReached = false;
+
+  let googleBusy: BusyPeriod[] = [];
+  let googleConnected = false;
+
+  if (owner.googleConnection?.isConnected) {
+    const fb = await getGoogleBusyIntervals(ownerId, localStartUtc, localEndUtc);
+    googleConnected = fb.connected;
+    googleBusy = fb.busy;
+  }
+
+  const startMins = toMinutes(windowStart);
+  const endMins = toMinutes(windowEnd);
+  const step = duration + settings.bufferMinutes;
+  const bufferMs = settings.bufferMinutes * 60 * 1000;
+  const minLeadMs = Date.now() + 15 * 60 * 1000;
+
+  const slots: SlotItem[] = [];
+
+  for (let c = startMins; c + duration <= endMins; c += step) {
+    const hh = Math.floor(c / 60)
+      .toString()
+      .padStart(2, "0");
+    const mm = (c % 60).toString().padStart(2, "0");
+
+    const slotStart = fromZonedTime(`${dateStr}T${hh}:${mm}:00`, timezone);
+    const slotEnd = addMinutes(slotStart, duration);
+    const sMs = slotStart.getTime();
+    const eMs = slotEnd.getTime();
+
+    const label = `${formatInTimeZone(slotStart, timezone, "h:mm a")} - ${formatInTimeZone(
+      slotEnd,
+      timezone,
+      "h:mm a"
+    )}`;
+
+    if (sMs < minLeadMs) {
+      slots.push({
+        startTime: slotStart.toISOString(),
+        endTime: slotEnd.toISOString(),
+        label,
+        status: "unavailable",
+      });
+      continue;
+    }
+
+    const isBookedInDb = activeBookings.some((b) =>
+      overlaps(sMs, eMs, b.startTime.getTime() - bufferMs, b.endTime.getTime() + bufferMs)
+    );
+    const isBusyInGoogle = googleBusy.some((b) =>
+      overlaps(sMs, eMs, b.start.getTime(), b.end.getTime())
+    );
+
+    let status: SlotItem["status"] = "available";
+    if (maxReached || isBookedInDb || isBusyInGoogle) {
+      status = "booked";
+    }
+
+    slots.push({
+      startTime: slotStart.toISOString(),
+      endTime: slotEnd.toISOString(),
+      label,
+      status,
+    });
+  }
+
+  return {
+    date: dateStr,
+    timezone,
+    durationMinutes: duration,
+    googleConnected,
+    slots,
+    maxReached,
+  };
+}
+
+export async function getMonthCalendarSummary(
+  ownerId: string,
+  year: number,
+  month: number, // 1-12
+  requestedDuration?: number
+) {
+  const owner = await prisma.owner.findUnique({
+    where: { id: ownerId },
+    include: {
+      settings: true,
+      googleConnection: { select: { isConnected: true } },
+      blockedDates: true,
+    },
+  });
+
+  if (!owner || !owner.settings) {
+    throw new Error("Interviewer settings not configured");
+  }
+
+  const settings = owner.settings;
+  const effectiveDuration =
+    requestedDuration && requestedDuration >= 10 && requestedDuration <= 180
+      ? requestedDuration
+      : settings.interviewDuration;
+  const timezone = "Asia/Kolkata";
+  const todayStr = formatInTimeZone(new Date(), timezone, "yyyy-MM-dd");
+  const maxDateStr = formatInTimeZone(
+    addDays(new Date(), settings.bookingWindowDays),
+    timezone,
+    "yyyy-MM-dd"
+  );
+
+  const daysInMonth = new Date(year, month, 0).getDate();
+  const monthPrefix = `${year}-${String(month).padStart(2, "0")}`;
+  const monthStartUtc = fromZonedTime(`${monthPrefix}-01T00:00:00`, timezone);
+  const monthEndUtc = fromZonedTime(
+    `${monthPrefix}-${String(daysInMonth).padStart(2, "0")}T23:59:59.999`,
+    timezone
+  );
+
+  const bookings = await prisma.booking.findMany({
+    where: {
+      ownerId,
+      status: { in: ["PENDING", "CONFIRMED"] },
+      startTime: { lt: monthEndUtc },
+      endTime: { gt: monthStartUtc },
+    },
+    select: { startTime: true, endTime: true },
+  });
+
+  let googleBusy: BusyPeriod[] = [];
+  if (owner.googleConnection?.isConnected) {
+    try {
+      const fb = await getGoogleBusyIntervals(ownerId, monthStartUtc, monthEndUtc);
+      googleBusy = fb.busy;
+    } catch (err) {
+      console.error("[Month Calendar FreeBusy Error]:", err);
+    }
+  }
+
+  const blockedSet = new Set(owner.blockedDates.map((b) => b.blockedDate));
+  const bufferMs = settings.bufferMinutes * 60 * 1000;
+  const step = effectiveDuration + settings.bufferMinutes;
+  const minLeadMs = Date.now() + 15 * 60 * 1000;
+
+  const dates: { date: string; status: DateStatus }[] = [];
+
+  for (let day = 1; day <= daysInMonth; day++) {
+    const dateStr = `${monthPrefix}-${String(day).padStart(2, "0")}`;
+    if (dateStr < todayStr || dateStr > maxDateStr || blockedSet.has(dateStr)) {
+      dates.push({ date: dateStr, status: "unavailable" });
+      continue;
+    }
+
+    const utcMid = fromZonedTime(`${dateStr}T00:00:00`, timezone);
+    const dow = Number(formatInTimeZone(utcMid, timezone, "i")) % 7;
+
+    if (!settings.workingDays.includes(dow)) {
+      dates.push({ date: dateStr, status: "unavailable" });
+      continue;
+    }
+
+    const startMins = toMinutes(settings.startTime);
+    const endMins = toMinutes(settings.endTime);
+
+    let hasAnySlot = false;
+    let hasOpenSlot = false;
+
+    for (let c = startMins; c + effectiveDuration <= endMins; c += step) {
+      const hh = Math.floor(c / 60).toString().padStart(2, "0");
+      const mm = (c % 60).toString().padStart(2, "0");
+      const slotStart = fromZonedTime(`${dateStr}T${hh}:${mm}:00`, timezone);
+      const slotEnd = addMinutes(slotStart, effectiveDuration);
+      const sMs = slotStart.getTime();
+      const eMs = slotEnd.getTime();
+
+      if (sMs < minLeadMs) continue;
+
+      hasAnySlot = true;
+      const busyInDb = bookings.some((b) =>
+        overlaps(sMs, eMs, b.startTime.getTime() - bufferMs, b.endTime.getTime() + bufferMs)
+      );
+      const busyInGoogle = googleBusy.some((b) =>
+        overlaps(sMs, eMs, b.start.getTime(), b.end.getTime())
+      );
+
+      if (!busyInDb && !busyInGoogle) {
+        hasOpenSlot = true;
+        break;
+      }
+    }
+
+    if (hasOpenSlot) {
+      dates.push({ date: dateStr, status: "available" });
+    } else if (hasAnySlot) {
+      dates.push({ date: dateStr, status: "fully_booked" });
+    } else {
+      dates.push({ date: dateStr, status: "unavailable" });
+    }
+  }
+
+  return { year, month, timezone, dates };
+}
