@@ -101,9 +101,13 @@ export async function getSlotsForDate(
   let googleConnected = false;
 
   if (owner.googleConnection?.isConnected) {
-    const fb = await getGoogleBusyIntervals(ownerId, localStartUtc, localEndUtc);
-    googleConnected = fb.connected;
-    googleBusy = fb.busy;
+    try {
+      const fb = await getGoogleBusyIntervals(ownerId, localStartUtc, localEndUtc);
+      googleConnected = fb.connected;
+      googleBusy = fb.busy;
+    } catch (err) {
+      console.error("[Slots FreeBusy Error]:", err);
+    }
   }
 
   const startMins = toMinutes(windowStart);
