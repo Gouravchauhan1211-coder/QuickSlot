@@ -290,10 +290,6 @@ publicRouter.post(
       }
     }
 
-    const bookingCode = `QS-${new Date().getFullYear()}-${crypto
-      .randomBytes(3)
-      .toString("hex")
-      .toUpperCase()}`;
     const activeSlotKey = `${fullOwner.id}_${startTime.toISOString()}`;
     const bufferMs = settings.bufferMinutes * 60 * 1000;
 
@@ -353,6 +349,23 @@ publicRouter.post(
           if (overlap) {
             throw new Error("SLOT_TAKEN");
           }
+
+          const year = new Date().getFullYear();
+          const codePrefix = `QS-${year}-`;
+          const existingCodes = await prismaTx.booking.findMany({
+            where: { bookingCode: { startsWith: codePrefix } },
+            select: { bookingCode: true },
+          });
+          let maxNum = 0;
+          for (const row of existingCodes) {
+            const suffix = row.bookingCode.slice(codePrefix.length);
+            if (/^\d{4}$/.test(suffix)) {
+              const n = Number(suffix);
+              if (n > maxNum) maxNum = n;
+            }
+          }
+          const nextNum = (maxNum % 9999) + 1;
+          const bookingCode = `${codePrefix}${String(nextNum).padStart(4, "0")}`;
 
           const cand = await prismaTx.candidate.create({
             data: {
