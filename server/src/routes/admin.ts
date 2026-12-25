@@ -47,11 +47,55 @@ adminRouter.get("/bookings", async (req: AuthenticatedRequest, res) => {
   const bookings = await prisma.booking.findMany({
     where,
     orderBy: { startTime: filter === "upcoming" ? "asc" : "desc" },
-    include: { candidate: true },
+    include: {
+      candidate: true,
+    },
   });
 
   res.json({ bookings });
 });
+
+adminRouter.get(
+  "/bookings/:id/resume",
+  async (req: AuthenticatedRequest, res) => {
+    const booking = await prisma.booking.findFirst({
+      where: { id: String(req.params.id), ownerId: req.owner!.ownerId },
+      include: {
+        candidate: {
+          include: { resumeFile: true },
+        },
+      },
+    });
+
+    if (!booking) {
+      res.status(404).json({ error: "Booking not found" });
+      return;
+    }
+
+    const file = booking.candidate.resumeFile;
+    if (file) {
+      res.setHeader("Content-Type", file.mimeType);
+      res.setHeader(
+        "Content-Disposition",
+        `attachment; filename="${encodeURIComponent(file.fileName)}"`
+      );
+      res.send(Buffer.from(file.fileData));
+      return;
+    }
+
+    if (booking.candidate.resumeText) {
+      res.setHeader("Content-Type", "text/plain; charset=utf-8");
+      res.setHeader(
+        "Content-Disposition",
+        `attachment; filename="resume-${booking.bookingCode}.txt"`
+      );
+      res.send(booking.candidate.resumeText);
+      return;
+    }
+
+    res.status(404).json({ error: "No resume available for this candidate" });
+  }
+);
 
 adminRouter.post(
   "/bookings/:id/cancel",

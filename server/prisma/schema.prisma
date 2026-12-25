@@ -14,6 +14,24 @@ enum BookingStatus {
   SYNC_FAILED
 }
 
+enum ProfileStatus {
+  ACCOUNT_CREATED
+  PROFILE_INCOMPLETE
+  PROFILE_SUBMITTED
+  UNDER_ADMIN_REVIEW
+  APPROVED
+  REJECTED
+  CHANGES_REQUESTED
+}
+
+enum DocumentType {
+  RESUME
+  PHOTO
+  PAN_CARD
+  CERTIFICATE
+  OTHER
+}
+
 model Owner {
   id           String   @id @default(cuid())
   email        String   @unique
@@ -23,10 +41,13 @@ model Owner {
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 
-  googleConnection GoogleCalendarConnection?
-  settings         AvailabilitySettings?
-  blockedDates     BlockedDate[]
-  bookings         Booking[]
+  googleConnection  GoogleCalendarConnection?
+  settings          AvailabilitySettings?
+  blockedDates      BlockedDate[]
+  bookings          Booking[]
+  studentAccounts   StudentAccount[]
+  studentAgreements StudentAgreement[]
+  auditLogs         AdminAuditLog[]
 }
 
 model GoogleCalendarConnection {
@@ -73,39 +94,241 @@ model BlockedDate {
 }
 
 model Candidate {
-  id          String   @id @default(cuid())
-  fullName    String
-  email       String
-  phone       String
-  companyName String?
-  round       String?
-  message     String?  @db.Text
-  createdAt   DateTime @default(now())
+  id                  String    @id @default(cuid())
+  fullName            String
+  email               String
+  phone               String
+  companyName         String?
+  rolePosition        String?
+  round               String?
+  message             String?   @db.Text
+  jobDescription      String?   @db.Text
+  introduction        String?   @db.Text
+  resumeText          String?   @db.Text
+  resumeSource        String?   // "UPLOAD" | "PASTE"
+  resumeFileName      String?
+  resumeMimeType      String?
+  resumeFileSize      Int?
+  resumeUpdatedAt     DateTime?
+  jdUpdatedAt         DateTime?
+  introUpdatedAt      DateTime?
+  submissionUpdatedAt DateTime?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @default(now()) @updatedAt
 
-  bookings Booking[]
+  resumeFile CandidateResumeFile?
+  aiAnalysis CandidateAiAnalysis?
+  bookings   Booking[]
 
   @@index([email])
 }
 
+model CandidateResumeFile {
+  id          String    @id @default(cuid())
+  candidateId String    @unique
+  candidate   Candidate @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+  fileName    String
+  mimeType    String
+  fileSize    Int
+  fileData    Bytes
+  updatedAt   DateTime  @updatedAt
+}
+
+model CandidateAiAnalysis {
+  id              String    @id @default(cuid())
+  candidateId     String    @unique
+  candidate       Candidate @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+  quickOverview   String    @db.Text
+  extractedSkills String[]  @default([])
+  matchedSkills   String[]  @default([])
+  missingSkills   String[]  @default([])
+  questions       Json
+  modelUsed       String
+  analyzedAt      DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+}
+
 model Booking {
-  id            String        @id @default(cuid())
-  bookingCode   String        @unique
-  ownerId       String
-  owner         Owner         @relation(fields: [ownerId], references: [id], onDelete: Cascade)
-  candidateId   String
-  candidate     Candidate     @relation(fields: [candidateId], references: [id], onDelete: Cascade)
-  bookingDate     String        // YYYY-MM-DD in owner timezone
-  startTime       DateTime
-  endTime         DateTime
-  durationMinutes Int           @default(30)
-  timezone        String
-  status        BookingStatus @default(CONFIRMED)
-  activeSlotKey String?       @unique
-  googleEventId String?
-  createdAt     DateTime      @default(now())
-  updatedAt     DateTime      @updatedAt
+  id               String          @id @default(cuid())
+  bookingCode      String          @unique
+  ownerId          String
+  owner            Owner           @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  candidateId      String
+  candidate        Candidate       @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+  studentAccountId String?
+  studentAccount   StudentAccount? @relation(fields: [studentAccountId], references: [id], onDelete: SetNull)
+  bookingDate      String          // YYYY-MM-DD in owner timezone
+  startTime        DateTime
+  endTime          DateTime
+  durationMinutes  Int             @default(30)
+  timezone         String
+  status           BookingStatus   @default(CONFIRMED)
+  activeSlotKey    String?         @unique
+  googleEventId    String?
+  createdAt        DateTime        @default(now())
+  updatedAt        DateTime        @updatedAt
 
   @@index([ownerId, bookingDate])
   @@index([ownerId, startTime, endTime])
   @@index([status])
+  @@index([studentAccountId])
+}
+
+model StudentAccount {
+  id                 String        @id @default(cuid())
+  ownerId            String
+  owner              Owner         @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  studentId          String        @unique
+  fullName           String
+  email              String        @unique
+  passwordHash       String
+  isActive           Boolean       @default(true)
+  mustChangePassword Boolean       @default(true)
+  hasLoggedIn        Boolean       @default(false)
+  profileStatus      ProfileStatus @default(ACCOUNT_CREATED)
+  lastLoginAt        DateTime?
+  createdAt          DateTime      @default(now())
+  updatedAt          DateTime      @updatedAt
+
+  profile       StudentProfile?
+  documents     StudentDocument[]
+  acceptances   AgreementAcceptance[]
+  approvals     ProfileApproval[]
+  notifications StudentNotification[]
+  bookings      Booking[]
+
+  @@index([ownerId, profileStatus])
+  @@index([studentId])
+  @@index([email])
+}
+
+model StudentProfile {
+  id                    String         @id @default(cuid())
+  studentAccountId      String         @unique
+  studentAccount        StudentAccount @relation(fields: [studentAccountId], references: [id], onDelete: Cascade)
+  // A. Personal Information
+  fullName              String?
+  fatherName            String?
+  motherName            String?
+  dateOfBirth           String?
+  gender                String?
+  // B. Contact Information
+  primaryEmail          String?
+  mobileNumber          String?
+  alternateMobileNumber String?
+  currentAddress        String?        @db.Text
+  permanentAddress      String?        @db.Text
+  state                 String?
+  city                  String?
+  pinCode               String?
+  // C. Educational Information
+  collegeName           String?
+  course                String?
+  branch                String?
+  currentSemester       String?
+  graduationYear        String?
+  cgpaOrPercentage      String?
+  tenthMarks            String?
+  twelfthMarks          String?
+  backlogs              String?
+  // D. Identity Information (Encrypted)
+  panEncrypted          String?        @db.Text
+  panMasked             String?
+  panPasswordEncrypted  String?        @db.Text
+  hasPanPassword        Boolean        @default(false)
+  completionPercent     Int            @default(0)
+  submittedAt           DateTime?
+  createdAt             DateTime       @default(now())
+  updatedAt             DateTime       @updatedAt
+}
+
+model StudentDocument {
+  id               String         @id @default(cuid())
+  studentAccountId String
+  studentAccount   StudentAccount @relation(fields: [studentAccountId], references: [id], onDelete: Cascade)
+  docType          DocumentType
+  label            String?
+  fileName         String
+  mimeType         String
+  fileSize         Int
+  fileData         Bytes
+  createdAt        DateTime       @default(now())
+  updatedAt        DateTime       @updatedAt
+
+  @@index([studentAccountId, docType])
+}
+
+model StudentAgreement {
+  id          String                @id @default(cuid())
+  ownerId     String
+  owner       Owner                 @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  version     String
+  title       String                @default("Student Placement Agreement")
+  contentText String?               @db.Text
+  pdfFileName String?
+  pdfMimeType String?
+  pdfFileSize Int?
+  pdfFileData Bytes?
+  isActive    Boolean               @default(true)
+  createdAt   DateTime              @default(now())
+  updatedAt   DateTime              @updatedAt
+
+  acceptances AgreementAcceptance[]
+
+  @@index([ownerId, isActive])
+}
+
+model AgreementAcceptance {
+  id               String           @id @default(cuid())
+  studentAccountId String
+  studentAccount   StudentAccount   @relation(fields: [studentAccountId], references: [id], onDelete: Cascade)
+  agreementId      String
+  agreement        StudentAgreement @relation(fields: [agreementId], references: [id], onDelete: Cascade)
+  agreementVersion String
+  accepted         Boolean          @default(true)
+  acceptedAt       DateTime         @default(now())
+  ipAddress        String?
+
+  @@unique([studentAccountId, agreementId])
+  @@index([studentAccountId])
+}
+
+model ProfileApproval {
+  id                String         @id @default(cuid())
+  studentAccountId  String
+  studentAccount    StudentAccount @relation(fields: [studentAccountId], references: [id], onDelete: Cascade)
+  status            ProfileStatus
+  adminComments     String?        @db.Text
+  rejectionReason   String?        @db.Text
+  reviewedByOwnerId String?
+  reviewedByName    String?
+  reviewedAt        DateTime       @default(now())
+
+  @@index([studentAccountId, reviewedAt])
+}
+
+model StudentNotification {
+  id               String         @id @default(cuid())
+  studentAccountId String
+  studentAccount   StudentAccount @relation(fields: [studentAccountId], references: [id], onDelete: Cascade)
+  title            String
+  message          String         @db.Text
+  type             String
+  isRead           Boolean        @default(false)
+  createdAt        DateTime       @default(now())
+
+  @@index([studentAccountId, isRead])
+}
+
+model AdminAuditLog {
+  id              String   @id @default(cuid())
+  ownerId         String
+  owner           Owner    @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  ownerEmail      String
+  action          String
+  targetStudentId String?
+  details         String?  @db.Text
+  createdAt       DateTime @default(now())
+
+  @@index([ownerId, createdAt])
 }

@@ -1,18 +1,31 @@
 import { Router } from "express";
 import { z } from "zod";
 import crypto from "crypto";
+import multer from "multer";
+import { SignJWT, jwtVerify } from "jose";
 import { Prisma } from "@prisma/client";
 import { addMinutes } from "date-fns";
-import { formatInTimeZone, fromZonedTime } from "date-fns-tz";
+import { formatInTimeZone } from "date-fns-tz";
 import rateLimit from "express-rate-limit";
 import { prisma } from "../lib/prisma";
 import { ensureDefaultOwnerExists } from "../lib/auth";
 import { getMonthCalendarSummary, getSlotsForDate } from "../lib/slots";
 import {
   createGoogleCalendarEvent,
+  deleteGoogleCalendarEvent,
   isSlotFreeOnGoogleCalendar,
 } from "../lib/googleCalendar";
 import { sendBookingEmail } from "../lib/email";
+import {
+  requireStudent,
+  StudentAuthenticatedRequest,
+} from "../lib/studentAuth";
+import {
+  extractResumeText,
+  isAllowedResumeFile,
+  MAX_RESUME_BYTES,
+  normalizeResumeMime,
+} from "../lib/resumeParser";
 
 export const publicRouter = Router();
 
@@ -22,15 +35,51 @@ const bookingLimiter = rateLimit({
   message: { error: "Too many booking requests. Please wait a minute." },
 });
 
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_RESUME_BYTES },
+});
+
+function getEditJwtSecret(): Uint8Array {
+  const secret =
+    process.env.JWT_SECRET || "trainify-dev-secret-change-in-production";
+  return new TextEncoder().encode(`edit:${secret}`);
+}
+
+async function signBookingEditToken(bookingCode: string, candidateId: string) {
+  return new SignJWT({ bookingCode, candidateId })
+    .setProtectedHeader({ alg: "HS256" })
+    .setIssuedAt()
+    .setExpirationTime("7d")
+    .sign(getEditJwtSecret());
+}
+
+async function verifyBookingEditToken(
+  token: string,
+  expectedBookingCode: string
+): Promise<boolean> {
+  try {
+    const { payload } = await jwtVerify(token, getEditJwtSecret());
+    return payload.bookingCode === expectedBookingCode;
+  } catch {
+    return false;
+  }
+}
+
 const createBookingSchema = z.object({
   fullName: z.string().trim().min(2, "Full name is required").max(120),
   email: z.string().trim().email("Valid email address is required"),
   phone: z.string().trim().min(7, "Valid phone number is required").max(25),
-  companyName: z.string().trim().max(160).optional().or(z.literal("")),
-  round: z.string().trim().max(120).optional().or(z.literal("")),
+  companyName: z.string().trim().min(1, "Company name is required").max(160),
+  rolePosition: z.string().trim().min(1, "Role / position is required").max(160),
+  round: z.string().trim().min(1, "Interview round is required").max(120),
   message: z.string().trim().max(500).optional().or(z.literal("")),
+  jobDescription: z.string().trim().max(25000).optional().or(z.literal("")),
+  introduction: z.string().trim().max(6000).optional().or(z.literal("")),
+  resumeText: z.string().trim().max(40000).optional().or(z.literal("")),
+  resumeSource: z.enum(["UPLOAD", "PASTE", "NONE"]).optional(),
   startTime: z.string().datetime("Invalid time slot"),
-  durationMinutes: z.number().int().min(10).max(180).optional(),
+  durationMinutes: z.coerce.number().int().min(10).max(180).optional(),
 });
 
 publicRouter.get("/info", async (_req, res) => {
@@ -109,8 +158,61 @@ publicRouter.get("/slots", async (req, res) => {
   }
 });
 
-publicRouter.post("/bookings", bookingLimiter, async (req, res) => {
+publicRouter.post(
+  "/parse-resume",
+  bookingLimiter,
+  upload.single("resume"),
+  async (req, res) => {
+    try {
+      if (!req.file) {
+        res.status(400).json({ error: "Please attach a PDF or DOCX resume file" });
+        return;
+      }
+      if (!isAllowedResumeFile(req.file.mimetype, req.file.originalname)) {
+        res.status(400).json({ error: "Only PDF and DOCX files are supported" });
+        return;
+      }
+
+      const extractedText = await extractResumeText(
+        req.file.buffer,
+        req.file.mimetype,
+        req.file.originalname
+      );
+
+      res.json({
+        fileName: req.file.originalname,
+        mimeType: normalizeResumeMime(req.file.mimetype, req.file.originalname),
+        fileSize: req.file.size,
+        extractedText,
+      });
+    } catch (err) {
+      console.error("[Parse Resume Error]:", err);
+      res.status(400).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : "Failed to read the uploaded resume file",
+      });
+    }
+  }
+);
+
+publicRouter.post(
+  "/bookings",
+  requireStudent,
+  bookingLimiter,
+  upload.single("resume"),
+  async (req: StudentAuthenticatedRequest, res) => {
   try {
+    if (req.student!.profileStatus !== "APPROVED") {
+      res.status(403).json({
+        error:
+          "Interview booking is restricted until your student profile is approved by the admin.",
+        profileStatus: req.student!.profileStatus,
+      });
+      return;
+    }
+
     const parsed = createBookingSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({
@@ -195,6 +297,43 @@ publicRouter.post("/bookings", bookingLimiter, async (req, res) => {
     const activeSlotKey = `${fullOwner.id}_${startTime.toISOString()}`;
     const bufferMs = settings.bufferMinutes * 60 * 1000;
 
+    let uploadedFileMeta: {
+      fileName: string;
+      mimeType: string;
+      fileSize: number;
+      buffer: Buffer;
+      extractedText: string;
+    } | null = null;
+
+    if (req.file) {
+      if (!isAllowedResumeFile(req.file.mimetype, req.file.originalname)) {
+        res.status(400).json({ error: "Only PDF and DOCX resume files are supported" });
+        return;
+      }
+      const extractedText = await extractResumeText(
+        req.file.buffer,
+        req.file.mimetype,
+        req.file.originalname
+      );
+      uploadedFileMeta = {
+        fileName: req.file.originalname,
+        mimeType: normalizeResumeMime(req.file.mimetype, req.file.originalname),
+        fileSize: req.file.size,
+        buffer: req.file.buffer,
+        extractedText,
+      };
+    }
+
+    const finalResumeText = uploadedFileMeta
+      ? uploadedFileMeta.extractedText || data.resumeText || null
+      : data.resumeText || null;
+    const finalResumeSource = uploadedFileMeta
+      ? "UPLOAD"
+      : finalResumeText
+        ? "PASTE"
+        : null;
+    const now = new Date();
+
     let reservedBooking;
     let candidate;
 
@@ -220,9 +359,32 @@ publicRouter.post("/bookings", bookingLimiter, async (req, res) => {
               fullName: data.fullName,
               email: data.email.toLowerCase(),
               phone: data.phone,
-              companyName: data.companyName || null,
-              round: data.round || null,
+              companyName: data.companyName,
+              rolePosition: data.rolePosition,
+              round: data.round,
               message: data.message || null,
+              jobDescription: data.jobDescription || null,
+              introduction: data.introduction || null,
+              resumeText: finalResumeText,
+              resumeSource: finalResumeSource,
+              resumeFileName: uploadedFileMeta?.fileName || null,
+              resumeMimeType: uploadedFileMeta?.mimeType || null,
+              resumeFileSize: uploadedFileMeta?.fileSize || null,
+              resumeUpdatedAt: finalResumeSource ? now : null,
+              jdUpdatedAt: data.jobDescription ? now : null,
+              introUpdatedAt: data.introduction ? now : null,
+              ...(uploadedFileMeta
+                ? {
+                    resumeFile: {
+                      create: {
+                        fileName: uploadedFileMeta.fileName,
+                        mimeType: uploadedFileMeta.mimeType,
+                        fileSize: uploadedFileMeta.fileSize,
+                        fileData: new Uint8Array(uploadedFileMeta.buffer),
+                      },
+                    },
+                  }
+                : {}),
             },
           });
 
@@ -231,6 +393,7 @@ publicRouter.post("/bookings", bookingLimiter, async (req, res) => {
               bookingCode,
               ownerId: fullOwner.id,
               candidateId: cand.id,
+              studentAccountId: req.student!.id,
               bookingDate,
               startTime,
               endTime,
@@ -333,6 +496,11 @@ publicRouter.post("/bookings", bookingLimiter, async (req, res) => {
       interviewerName: fullOwner.name,
     });
 
+    const editToken = await signBookingEditToken(
+      finalBooking.bookingCode,
+      candidate.id
+    );
+
     res.status(201).json({
       booking: {
         bookingCode: finalBooking.bookingCode,
@@ -343,6 +511,7 @@ publicRouter.post("/bookings", bookingLimiter, async (req, res) => {
         status: finalBooking.status,
         candidateName: candidate.fullName,
       },
+      editToken,
     });
   } catch (err) {
     console.error("[Public Booking Error]:", err);
@@ -388,3 +557,293 @@ publicRouter.get("/bookings/:bookingCode", async (req, res) => {
     res.status(500).json({ error: "Failed to fetch confirmation" });
   }
 });
+
+async function authorizeCandidateSubmissionAccess(
+  bookingCode: string,
+  auth: { email?: string; editToken?: string }
+) {
+  const booking = await prisma.booking.findUnique({
+    where: { bookingCode },
+    include: { candidate: true },
+  });
+  if (!booking) return { error: "Booking not found", status: 404 as const, booking: null };
+
+  const tokenOk = auth.editToken
+    ? await verifyBookingEditToken(auth.editToken, bookingCode)
+    : false;
+  const emailOk =
+    Boolean(auth.email) &&
+    auth.email!.trim().toLowerCase() === booking.candidate.email.toLowerCase();
+
+  if (!tokenOk && !emailOk) {
+    return {
+      error: "Please verify with the email address used for this booking.",
+      status: 403 as const,
+      booking: null,
+    };
+  }
+  return { booking, error: null, status: 200 as const };
+}
+
+publicRouter.post("/bookings/:bookingCode/submission", async (req, res) => {
+  try {
+    const authResult = await authorizeCandidateSubmissionAccess(
+      String(req.params.bookingCode),
+      {
+        email: typeof req.body?.email === "string" ? req.body.email : undefined,
+        editToken:
+          typeof req.body?.editToken === "string" ? req.body.editToken : undefined,
+      }
+    );
+
+    if (!authResult.booking) {
+      res.status(authResult.status).json({ error: authResult.error });
+      return;
+    }
+
+    const { booking } = authResult;
+    const c = booking.candidate;
+    const editToken = await signBookingEditToken(booking.bookingCode, c.id);
+
+    res.json({
+      editToken,
+      submission: {
+        companyName: c.companyName || "",
+        rolePosition: c.rolePosition || "",
+        round: c.round || "",
+        jobDescription: c.jobDescription || "",
+        introduction: c.introduction || "",
+        resumeSource: c.resumeSource,
+        resumeFileName: c.resumeFileName,
+        resumeFileSize: c.resumeFileSize,
+        resumeText: c.resumeText || "",
+        submissionUpdatedAt: c.submissionUpdatedAt,
+      },
+    });
+  } catch (err) {
+    console.error("[Load Submission Error]:", err);
+    res.status(500).json({ error: "Failed to load submission" });
+  }
+});
+
+const updateSubmissionSchema = z.object({
+  email: z.string().email().optional(),
+  editToken: z.string().optional(),
+  companyName: z.string().trim().max(160).optional(),
+  rolePosition: z.string().trim().max(160).optional(),
+  round: z.string().trim().max(120).optional(),
+  jobDescription: z.string().trim().max(25000).optional(),
+  introduction: z.string().trim().max(6000).optional(),
+  resumeText: z.string().trim().max(40000).optional(),
+  resumeSource: z.enum(["UPLOAD", "PASTE", "NONE"]).optional(),
+});
+
+publicRouter.put(
+  "/bookings/:bookingCode/submission",
+  bookingLimiter,
+  upload.single("resume"),
+  async (req, res) => {
+    try {
+      const parsed = updateSubmissionSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: parsed.error.issues[0]?.message || "Invalid submission data",
+        });
+        return;
+      }
+
+      const data = parsed.data;
+      const authResult = await authorizeCandidateSubmissionAccess(
+        String(req.params.bookingCode),
+        { email: data.email, editToken: data.editToken }
+      );
+
+      if (!authResult.booking) {
+        res.status(authResult.status).json({ error: authResult.error });
+        return;
+      }
+
+      const { booking } = authResult;
+      const c = booking.candidate;
+      const now = new Date();
+
+      const updateData: Prisma.CandidateUpdateInput = {
+        submissionUpdatedAt: now,
+      };
+
+      if (data.companyName !== undefined) {
+        updateData.companyName = data.companyName || null;
+      }
+      if (data.rolePosition !== undefined) {
+        updateData.rolePosition = data.rolePosition || null;
+      }
+      if (data.round !== undefined) {
+        updateData.round = data.round || null;
+      }
+      if (data.jobDescription !== undefined && data.jobDescription !== (c.jobDescription || "")) {
+        updateData.jobDescription = data.jobDescription || null;
+        updateData.jdUpdatedAt = now;
+      }
+      if (data.introduction !== undefined && data.introduction !== (c.introduction || "")) {
+        updateData.introduction = data.introduction || null;
+        updateData.introUpdatedAt = now;
+      }
+
+      if (req.file) {
+        if (!isAllowedResumeFile(req.file.mimetype, req.file.originalname)) {
+          res.status(400).json({ error: "Only PDF and DOCX files are supported" });
+          return;
+        }
+        const extractedText = await extractResumeText(
+          req.file.buffer,
+          req.file.mimetype,
+          req.file.originalname
+        );
+        const mimeType = normalizeResumeMime(req.file.mimetype, req.file.originalname);
+
+        updateData.resumeSource = "UPLOAD";
+        updateData.resumeFileName = req.file.originalname;
+        updateData.resumeMimeType = mimeType;
+        updateData.resumeFileSize = req.file.size;
+        updateData.resumeText = extractedText || data.resumeText || null;
+        updateData.resumeUpdatedAt = now;
+
+        await prisma.candidateResumeFile.upsert({
+          where: { candidateId: c.id },
+          create: {
+            candidateId: c.id,
+            fileName: req.file.originalname,
+            mimeType,
+            fileSize: req.file.size,
+            fileData: new Uint8Array(req.file.buffer),
+          },
+          update: {
+            fileName: req.file.originalname,
+            mimeType,
+            fileSize: req.file.size,
+            fileData: new Uint8Array(req.file.buffer),
+          },
+        });
+      } else if (data.resumeSource === "NONE") {
+        updateData.resumeSource = null;
+        updateData.resumeFileName = null;
+        updateData.resumeMimeType = null;
+        updateData.resumeFileSize = null;
+        updateData.resumeText = null;
+        updateData.resumeUpdatedAt = now;
+        await prisma.candidateResumeFile.deleteMany({ where: { candidateId: c.id } });
+      } else if (data.resumeSource === "PASTE" && data.resumeText !== undefined) {
+        updateData.resumeSource = data.resumeText ? "PASTE" : null;
+        updateData.resumeFileName = null;
+        updateData.resumeMimeType = null;
+        updateData.resumeFileSize = null;
+        updateData.resumeText = data.resumeText || null;
+        updateData.resumeUpdatedAt = now;
+        await prisma.candidateResumeFile.deleteMany({ where: { candidateId: c.id } });
+      }
+
+      const updated = await prisma.candidate.update({
+        where: { id: c.id },
+        data: updateData,
+      });
+
+      res.json({
+        submission: {
+          companyName: updated.companyName || "",
+          rolePosition: updated.rolePosition || "",
+          round: updated.round || "",
+          jobDescription: updated.jobDescription || "",
+          introduction: updated.introduction || "",
+          resumeSource: updated.resumeSource,
+          resumeFileName: updated.resumeFileName,
+          resumeFileSize: updated.resumeFileSize,
+          resumeText: updated.resumeText || "",
+          submissionUpdatedAt: updated.submissionUpdatedAt,
+        },
+      });
+    } catch (err) {
+      console.error("[Update Submission Error]:", err);
+      res.status(500).json({ error: "Failed to update submission" });
+    }
+  }
+);
+
+publicRouter.post(
+  "/bookings/:bookingCode/cancel",
+  bookingLimiter,
+  async (req, res) => {
+    try {
+      const authResult = await authorizeCandidateSubmissionAccess(
+        String(req.params.bookingCode),
+        {
+          email: typeof req.body?.email === "string" ? req.body.email : undefined,
+          editToken:
+            typeof req.body?.editToken === "string"
+              ? req.body.editToken
+              : undefined,
+        }
+      );
+
+      if (!authResult.booking) {
+        res.status(authResult.status).json({ error: authResult.error });
+        return;
+      }
+
+      const booking = authResult.booking;
+      if (booking.status === "CANCELLED") {
+        res.status(400).json({ error: "Booking is already cancelled" });
+        return;
+      }
+
+      if (booking.googleEventId) {
+        try {
+          await deleteGoogleCalendarEvent(
+            booking.ownerId,
+            booking.googleEventId
+          );
+        } catch (err) {
+          console.error("[Candidate Cancel GCal Error]:", err);
+          res.status(502).json({
+            error: "Failed to remove event from Google Calendar",
+          });
+          return;
+        }
+      }
+
+      const owner = await prisma.owner.findUnique({
+        where: { id: booking.ownerId },
+        select: { name: true },
+      });
+
+      const updated = await prisma.booking.update({
+        where: { id: booking.id },
+        data: {
+          status: "CANCELLED",
+          activeSlotKey: null,
+        },
+      });
+
+      await sendBookingEmail("CANCELLATION", {
+        bookingCode: updated.bookingCode,
+        candidateName: booking.candidate.fullName,
+        candidateEmail: booking.candidate.email,
+        companyName: booking.candidate.companyName,
+        round: booking.candidate.round,
+        startTime: updated.startTime,
+        endTime: updated.endTime,
+        timezone: updated.timezone,
+        interviewerName: owner?.name || "Interviewer",
+      });
+
+      res.json({
+        booking: {
+          bookingCode: updated.bookingCode,
+          status: updated.status,
+        },
+      });
+    } catch (err) {
+      console.error("[Candidate Cancel Booking Error]:", err);
+      res.status(500).json({ error: "Failed to cancel appointment" });
+    }
+  }
+);

@@ -88,15 +88,31 @@ export async function requireOwner(
   res: Response,
   next: NextFunction
 ) {
-  const token = req.cookies?.[OWNER_COOKIE_NAME];
+  const authHeader = req.headers.authorization;
+  const bearerToken =
+    authHeader && authHeader.startsWith("Bearer ")
+      ? authHeader.slice(7).trim()
+      : undefined;
+  const token = req.cookies?.[OWNER_COOKIE_NAME] || bearerToken;
+
   if (!token) {
-    res.status(401).json({ error: "Owner authentication required" });
+    res.status(401).json({
+      success: false,
+      error: "Owner authentication required",
+      message: "Owner authentication required",
+      data: null,
+    });
     return;
   }
 
   const session = await verifyOwnerSession(token);
   if (!session) {
-    res.status(401).json({ error: "Session expired. Please sign in again." });
+    res.status(401).json({
+      success: false,
+      error: "Session expired. Please sign in again.",
+      message: "Session expired. Please sign in again.",
+      data: null,
+    });
     return;
   }
 

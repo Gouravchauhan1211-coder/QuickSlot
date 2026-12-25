@@ -13,6 +13,11 @@ import { publicRouter } from "./routes/public";
 import { authRouter } from "./routes/auth";
 import { googleRouter } from "./routes/google";
 import { adminRouter } from "./routes/admin";
+import { candidatesRouter } from "./routes/candidates";
+import { bookingsRouter } from "./routes/bookings";
+import { studentRouter } from "./routes/student";
+import { adminStudentsRouter } from "./routes/adminStudents";
+import { interviewsLookupRouter } from "./routes/interviewsLookup";
 
 const app = express();
 app.set("trust proxy", 1);
@@ -37,6 +42,11 @@ app.use("/api/public", publicRouter);
 app.use("/api/auth", authRouter);
 app.use("/api/google", googleRouter);
 app.use("/api/admin", adminRouter);
+app.use("/api/admin", adminStudentsRouter);
+app.use("/api/student", studentRouter);
+app.use("/api/candidates", candidatesRouter);
+app.use("/api/bookings", bookingsRouter);
+app.use("/api/v1/interviews", interviewsLookupRouter);
 
 app.listen(PORT, () => {
   console.log(`Trainify Interview Server running on http://localhost:${PORT}`);

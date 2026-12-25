@@ -14,6 +14,11 @@ import {
 } from "lucide-react";
 import { apiFetch } from "../lib/api";
 import { ThemeToggle } from "../components/ThemeToggle";
+import {
+  CandidateSubmissionFields,
+  CandidateSubmissionState,
+  resolveRoundValue,
+} from "../components/CandidateSubmissionFields";
 
 interface PortalInfo {
   name: string;
@@ -43,6 +48,17 @@ const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 export function BookingPage() {
   const navigate = useNavigate();
 
+  const [studentSession, setStudentSession] = useState<{
+    studentId: string;
+    fullName: string;
+    email: string;
+    profileStatus: string;
+    mobileNumber?: string;
+    rejectionReason?: string | null;
+    adminComments?: string | null;
+  } | null>(null);
+  const [checkingStudent, setCheckingStudent] = useState(true);
+
   const [info, setInfo] = useState<PortalInfo | null>(null);
   const [currentMonth, setCurrentMonth] = useState(() => {
     const now = new Date();
@@ -65,9 +81,62 @@ export function BookingPage() {
   const [fullName, setFullName] = useState("");
   const [email, setEmail] = useState("");
   const [phone, setPhone] = useState("");
-  const [companyName, setCompanyName] = useState("");
-  const [round, setRound] = useState("");
+  const [submission, setSubmission] = useState<CandidateSubmissionState>({
+    companyName: "",
+    rolePosition: "",
+    roundOption: "",
+    customRound: "",
+    jobDescription: "",
+    introduction: "",
+    resumeMode: "UPLOAD",
+    resumeFile: null,
+    resumeFileName: "",
+    resumeFileSize: 0,
+    resumeText: "",
+  });
   const [message, setMessage] = useState("");
+
+  useEffect(() => {
+    apiFetch<{
+      student: {
+        studentId: string;
+        fullName: string;
+        email: string;
+        profileStatus: string;
+        profile?: { mobileNumber?: string | null } | null;
+        approvals?: Array<{
+          rejectionReason?: string | null;
+          adminComments?: string | null;
+        }>;
+      };
+    }>("/api/student/me")
+      .then((res) => {
+        const s = res.student;
+        if (
+          s.profileStatus === "ACCOUNT_CREATED" ||
+          s.profileStatus === "PROFILE_INCOMPLETE"
+        ) {
+          navigate("/student/profile");
+          return;
+        }
+        setStudentSession({
+          studentId: s.studentId,
+          fullName: s.fullName,
+          email: s.email,
+          profileStatus: s.profileStatus,
+          mobileNumber: s.profile?.mobileNumber || "",
+          rejectionReason: s.approvals?.[0]?.rejectionReason || null,
+          adminComments: s.approvals?.[0]?.adminComments || null,
+        });
+        setFullName((prev) => prev || s.fullName || "");
+        setEmail((prev) => prev || s.email || "");
+        setPhone((prev) => prev || s.profile?.mobileNumber || "");
+      })
+      .catch(() => {
+        navigate("/student/login");
+      })
+      .finally(() => setCheckingStudent(false));
+  }, [navigate]);
 
   useEffect(() => {
     apiFetch<{ interviewer: PortalInfo }>("/api/public/info")
@@ -149,23 +218,65 @@ export function BookingPage() {
     setError(null);
 
     try {
-      const res = await apiFetch<{ booking: { bookingCode: string } }>(
-        "/api/public/bookings",
-        {
-          method: "POST",
-          body: JSON.stringify({
-            fullName,
-            email,
-            phone,
-            companyName,
-            round,
-            message,
-            startTime: selectedSlot.startTime,
-            durationMinutes: duration,
-          }),
-        }
+      const resolvedRound = resolveRoundValue(
+        submission.roundOption,
+        submission.customRound
       );
-      navigate(`/confirmation/${res.booking.bookingCode}`);
+      if (
+        !fullName.trim() ||
+        !email.trim() ||
+        !phone.trim() ||
+        !submission.companyName.trim() ||
+        !submission.rolePosition.trim() ||
+        !resolvedRound
+      ) {
+        setError(
+          "Please fill all mandatory fields: Full Name, Email, Phone, Company Name, Role / Position, and Interview Round."
+        );
+        setSubmitting(false);
+        return;
+      }
+      const fd = new FormData();
+      fd.append("fullName", fullName);
+      fd.append("email", email);
+      fd.append("phone", phone);
+      fd.append("companyName", submission.companyName);
+      fd.append("rolePosition", submission.rolePosition);
+      fd.append("round", resolvedRound);
+      fd.append("message", message);
+      fd.append("jobDescription", submission.jobDescription);
+      fd.append("introduction", submission.introduction);
+      fd.append("resumeText", submission.resumeText);
+      fd.append(
+        "resumeSource",
+        submission.resumeFile
+          ? "UPLOAD"
+          : submission.resumeText.trim()
+            ? "PASTE"
+            : "NONE"
+      );
+      fd.append("startTime", selectedSlot.startTime);
+      fd.append("durationMinutes", String(duration));
+      if (submission.resumeFile) {
+        fd.append("resume", submission.resumeFile);
+      }
+
+      const res = await apiFetch<{
+        booking: { bookingCode: string };
+        editToken?: string;
+      }>("/api/public/bookings", {
+        method: "POST",
+        body: fd,
+      });
+      if (res.editToken) {
+        sessionStorage.setItem(
+          `quickslot_edit_${res.booking.bookingCode}`,
+          res.editToken
+        );
+      }
+      navigate(`/confirmation/${res.booking.bookingCode}`, {
+        state: { editToken: res.editToken },
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Booking failed");
       setSelectedSlot(null);
@@ -192,13 +303,53 @@ export function BookingPage() {
       ? Intl.DateTimeFormat().resolvedOptions().timeZone
       : "";
 
-  if (loadingInit) {
+  if (loadingInit || checkingStudent) {
     return (
       <div className="min-h-screen flex flex-col items-center justify-center bg-slate-50 dark:bg-slate-950">
         <Loader2 className="h-9 w-9 animate-spin text-blue-600" />
         <p className="mt-3 text-sm text-slate-500 dark:text-slate-400">
           Loading QuickSlot...
         </p>
+      </div>
+    );
+  }
+
+  if (studentSession && studentSession.profileStatus !== "APPROVED") {
+    return (
+      <div className="min-h-screen flex flex-col items-center justify-center bg-slate-50 dark:bg-slate-950 p-4">
+        <div className="max-w-lg w-full rounded-2xl border border-slate-200 bg-white p-8 text-center shadow-sm dark:border-slate-800 dark:bg-slate-900 space-y-4">
+          <AlertCircle className="mx-auto h-10 w-10 text-amber-500" />
+          <h1 className="text-xl font-bold text-slate-900 dark:text-white">
+            Interview Booking Restricted
+          </h1>
+          <p className="text-sm text-slate-600 dark:text-slate-400">
+            {studentSession.profileStatus === "PROFILE_SUBMITTED" ||
+            studentSession.profileStatus === "UNDER_ADMIN_REVIEW"
+              ? "Your profile is awaiting admin approval."
+              : studentSession.profileStatus === "REJECTED"
+                ? `Your profile was rejected: ${studentSession.rejectionReason || "Please update and resubmit."}`
+                : studentSession.profileStatus === "CHANGES_REQUESTED"
+                  ? `Admin requested changes: ${studentSession.adminComments || "Please update and resubmit."}`
+                  : "Please complete and submit your profile for admin approval."}
+          </p>
+          <div className="flex flex-wrap justify-center gap-3 pt-2">
+            <Link
+              to="/student/dashboard"
+              className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200"
+            >
+              Go to Dashboard
+            </Link>
+            {(studentSession.profileStatus === "REJECTED" ||
+              studentSession.profileStatus === "CHANGES_REQUESTED") && (
+              <Link
+                to="/student/profile"
+                className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700"
+              >
+                Edit &amp; Resubmit Profile
+              </Link>
+            )}
+          </div>
+        </div>
       </div>
     );
   }
@@ -233,6 +384,12 @@ export function BookingPage() {
                 : "Standard Schedule"}
             </div>
             <ThemeToggle />
+            <Link
+              to="/student/dashboard"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+            >
+              Dashboard
+            </Link>
             <Link
               to="/admin"
               className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
@@ -507,8 +664,8 @@ export function BookingPage() {
             </h2>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
               {selectedSlot
-                ? `Booking for ${selectedDate} • ${selectedSlot.label}`
-                : "Please select an available green time slot first."}
+                ? `Booking for ${selectedDate} • ${selectedSlot.label} (Fields marked * are mandatory)`
+                : "Please select an available green time slot first. Fields marked * are mandatory."}
             </p>
 
             <form onSubmit={handleConfirmBooking} className="mt-5 space-y-3.5">
@@ -555,34 +712,11 @@ export function BookingPage() {
                 </div>
               </div>
 
-              <div className="grid gap-3 sm:grid-cols-2">
-                <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
-                    Company Name *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="e.g. TCS, Infosys, Google"
-                    value={companyName}
-                    onChange={(e) => setCompanyName(e.target.value)}
-                    className="h-10 w-full rounded-xl border border-slate-200 bg-white px-3.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:placeholder:text-slate-500"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
-                    Round *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="e.g. Round 1, Technical, HR"
-                    value={round}
-                    onChange={(e) => setRound(e.target.value)}
-                    className="h-10 w-full rounded-xl border border-slate-200 bg-white px-3.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:placeholder:text-slate-500"
-                  />
-                </div>
-              </div>
+              <CandidateSubmissionFields
+                value={submission}
+                onChange={setSubmission}
+                requireCompanyAndRound
+              />
 
               <div>
                 <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
